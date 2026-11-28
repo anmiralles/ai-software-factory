@@ -1,13 +1,5 @@
 # AI Software Factory on Kubernetes / OpenShift
 
-> **This copy is adapted for a single-GPU cluster.** It is [piomin/ai-software-factory](https://github.com/piomin/ai-software-factory)
-> with the model layer re-specified to run on one NVIDIA L4 (23 GB) instead of the two RTX PRO 6000
-> Blackwell GPUs the original assumes. Everything else — pipelines, triggers, security model, the
-> agent image and the skills artifact — is unchanged. The adapted manifests are the ones in this
-> repository, and the README text below describes what they actually contain. See
-> [section 12](#12-deployment-log-single-gpu-adaptation) for the full list of changes, why each was
-> needed, and the measured results from a working end-to-end run.
-
 A self-hosted "software factory" that turns GitHub issues and comments into pull requests.
 GitHub events are received by Tekton Triggers, executed as Tekton pipelines, and handled by a
 coding agent ([OpenCode](https://opencode.ai)) that talks to an open model served by
@@ -1558,3 +1550,11 @@ attempt (0 of 3 fix attempts used), and the pull request was opened and auto-mer
   changed.
 - **Check tool calling, not just `/v1/models`.** The wrong `--tool-call-parser` leaves the endpoint
   looking healthy while the agent silently never runs a tool. The probe is in section 5.
+
+> **This copy is adapted for a single-GPU cluster.** It is [piomin/ai-software-factory](https://github.com/piomin/ai-software-factory)
+> with the model layer re-specified to run on one NVIDIA L4 (23 GB) instead of the two RTX PRO 6000
+> Blackwell GPUs the original assumes. Everything else — pipelines, triggers, security model, the
+> agent image and the skills artifact — is unchanged. The adapted manifests are the ones in this
+> repository, and the README text below describes what they actually contain. See
+> [section 12](#12-deployment-log-single-gpu-adaptation) for the full list of changes, why each was
+> needed, and the measured results from a working end-to-end run.
