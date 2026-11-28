@@ -1,5 +1,13 @@
 # AI Software Factory on Kubernetes / OpenShift
 
+> **This copy is adapted for a single-GPU cluster.** It is [piomin/ai-software-factory](https://github.com/piomin/ai-software-factory)
+> with the model layer re-specified to run on one NVIDIA L4 (23 GB) instead of the two RTX PRO 6000
+> Blackwell GPUs the original assumes. Everything else — pipelines, triggers, security model, the
+> agent image and the skills artifact — is unchanged. The adapted manifests are the ones in this
+> repository, and the README text below describes what they actually contain. See
+> [section 12](#12-deployment-log-single-gpu-adaptation) for the full list of changes, why each was
+> needed, and the measured results from a working end-to-end run.
+
 A self-hosted "software factory" that turns GitHub issues and comments into pull requests.
 GitHub events are received by Tekton Triggers, executed as Tekton pipelines, and handled by a
 coding agent ([OpenCode](https://opencode.ai)) that talks to an open model served by
@@ -120,13 +128,18 @@ Namespaces used: `ai` for models and `agents` for pipelines and triggers.
 ### 1.1 Cluster and GPU nodes
 
 - An OpenShift cluster (the setup was built on ROSA) with permissions to install operators.
-- At least one GPU machine pool. Each model deployment in `ai/` requests **2 GPUs**
-  (`--tensor-parallel-size=2`), 180 GiB of memory and a 300 GiB cache volume. Both deployments
-  ship with `replicas: 0`; run only one at a time unless you have 4 GPUs.
+- At least one GPU. `ai/deployment-qwen38-flash.yaml` in this repository requests **1 GPU**
+  (`--tensor-parallel-size=1`), 32 GiB of memory and a 100 GiB cache volume, and fits on a
+  24 GB card. It ships with `replicas: 0`.
+  `ai/deployment-qwen3-coder.yaml` is the untouched original and still asks for **2 GPUs**;
+  run only one of the two at a time.
 - The model manifests tolerate the `nvidia.com/gpu:NoSchedule` taint. If you taint your GPU nodes
-  differently, change the `tolerations` in `ai/`.
-- The checkpoints are NVFP4 quantized. Check the vLLM release notes for the GPU generation you
-  use, because FP4 kernels are primarily aimed at Blackwell GPUs.
+  differently, change the `tolerations` in `ai/`. A single-node cluster with no taint works too —
+  the toleration is simply unused.
+- `qwen38-flash` serves a **W4A16** checkpoint, which runs on Ampere and newer. The original NVFP4
+  checkpoints need Blackwell (sm_100): FP4 kernels do not exist for older cards, so an Ada or
+  Ampere GPU fails at load time rather than running slowly. `ai/deployment-qwen3-coder.yaml` is
+  still NVFP4 and still needs Blackwell.
 - A default `StorageClass` that supports `ReadWriteOnce` (the manifests use `gp3-csi`).
 - Access to `registry.redhat.io` for the vLLM images (the cluster pull secret normally covers it).
 
@@ -233,14 +246,20 @@ installation tokens, so no personal access token is needed.
 
 ### 2.4 Commit identity
 
-The pipelines set the commit author to `ai-software-factory-agent[bot]` with an email like
-`5642464+ai-software-factory-agent[bot]@users.noreply.github.com`. Replace the name and the
-number in the `GIT_AUTHOR_*` and `GIT_COMMITTER_*` variables of the `publish` steps with your
+The pipelines set the commit author to the app's bot user. In this repository that is
+`amiralle-ai-software-factory-agent[bot]` /
+`362412248+amiralle-ai-software-factory-agent[bot]@users.noreply.github.com`. Replace the name and
+the number in the `GIT_AUTHOR_*` and `GIT_COMMITTER_*` variables of the `publish` steps with your
 app's slug and bot user id:
 
 ```bash
 gh api "/users/<app-slug>%5Bbot%5D" --jq .id
 ```
+
+The same bot login also appears in the CEL filter of the `new-issue` trigger in
+`tekton/eventlistener-new-issue.yaml`, which is what lets the task issues created by the
+requirements agent trigger a run. Change it there too, or the requirements agent's issues will be
+ignored.
 
 ## 3. Secrets on OpenShift
 
@@ -424,9 +443,16 @@ oras push quay.io/<org>/<skills-repo>:<version> skills.tar.gz
 
 ## 5. The AI model (vLLM)
 
-The manifests in `ai/` run `vllm serve` for Qwen3.8 Flash (`qwen38-flash`) and Qwen3 Coder
-(`qwen3-coder`). The pipelines use **Qwen3.8 Flash**, served as `qwen38_flash`, with tool calling
-enabled and a 128k context.
+The manifests in `ai/` run `vllm serve` for two models. The pipelines use the one named
+`qwen38-flash` and served as **`qwen38_flash`**, with tool calling enabled and a 32k context.
+
+The deployment and service names, and the served model name, are deliberately kept from the
+original even though the checkpoint behind them changed: that way the agent configuration in
+section 6.1 and all four pipelines reference the same `http://qwen38-flash.ai.svc.cluster.local:8000/v1`
+and the same model id, and only the context limit had to be edited. The checkpoint here is
+**`nm-testing/Qwen3-Coder-30B-A3B-Instruct-W4A16-awq`** — the same Qwen3-Coder family as upstream,
+quantized to 4-bit weights so that its 16.7 GB fit on a single 24 GB card. It is a mixture of
+experts with 3B active parameters, so it stays fast despite the quantization.
 
 **Cache volume** (`ai/pvc-qwen38-flash-cache.yaml`). The Hugging Face cache lives on a persistent
 volume so the weights are downloaded only once:
@@ -442,7 +468,7 @@ spec:
     - ReadWriteOnce
   resources:
     requests:
-      storage: 300Gi
+      storage: 100Gi
   storageClassName: gp3-csi
 ```
 
@@ -451,8 +477,7 @@ oc apply -f ai/pvc-qwen38-flash-cache.yaml
 ```
 
 **Deployment** (`ai/deployment-qwen38-flash.yaml`, shortened). The arguments that matter are the
-served model name, tensor parallelism over two GPUs, the context length and the tool-calling
-parser, which OpenCode relies on:
+served model name, the context length and the tool-calling parser, which OpenCode relies on:
 
 ```yaml
 apiVersion: apps/v1
@@ -478,22 +503,22 @@ spec:
           effect: NoSchedule
       containers:
         - name: vllm
-          image: registry.redhat.io/rhaii-preview/vllm-cuda-rhel9:v0.31.0
+          image: registry.redhat.io/rhaii/vllm-cuda-rhel9:3.5.4
           command:
             - vllm
             - serve
           args:
-            - RedHatAI/Qwen3.8-Flash-Next-NVFP4
+            - nm-testing/Qwen3-Coder-30B-A3B-Instruct-W4A16-awq
             - --port=8000
             - --served-model-name=qwen38_flash
-            - --tensor-parallel-size=2
-            - --max-model-len=131072
-            - --gpu-memory-utilization=0.90
+            - --tensor-parallel-size=1
+            - --max-model-len=32768
+            - --gpu-memory-utilization=0.95
+            - --kv-cache-dtype=fp8
+            - --max-num-seqs=4
             - --enable-auto-tool-choice
             - --tool-call-parser=qwen3_coder
-            - --reasoning-parser=qwen3
             - --enforce-eager
-            - --no-enable-flashinfer-autotune
           env:
             - name: HUGGING_FACE_HUB_TOKEN
               valueFrom:
@@ -506,13 +531,13 @@ spec:
             - containerPort: 8000
           resources:
             requests:
-              cpu: "4"
-              memory: 180Gi
-              nvidia.com/gpu: "2"
+              cpu: "8"
+              memory: 32Gi
+              nvidia.com/gpu: "1"
             limits:
               cpu: "16"
-              memory: 200Gi
-              nvidia.com/gpu: "2"
+              memory: 64Gi
+              nvidia.com/gpu: "1"
           # startup, liveness and readiness probes on /health:8000 omitted;
           # the startup probe allows about an hour for the first download
           volumeMounts:
@@ -528,7 +553,7 @@ spec:
         - name: shm
           emptyDir:
             medium: Memory
-            sizeLimit: 32Gi
+            sizeLimit: 8Gi
         - name: cache
           persistentVolumeClaim:
             claimName: qwen38-flash-cache
@@ -559,8 +584,9 @@ oc scale deployment/qwen38-flash -n ai --replicas=1
 ```
 
 `ai/deployment-qwen3-coder.yaml` and `ai/service-qwen3-coder.yaml` define the second model the same
-way (`RedHatAI/Qwen3-Coder-Next-NVFP4`, served as `qwen3_coder`, no cache volume). Both ship with
-`replicas: 0`; run only one at a time unless you have 4 GPUs.
+way (`RedHatAI/Qwen3-Coder-Next-NVFP4`, served as `qwen3_coder`, no cache volume). That one is
+unmodified from the original and still wants 2 Blackwell GPUs. Both ship with `replicas: 0`; run
+only one at a time.
 
 The first start downloads the weights, which can take a long time. Watch it with
 `oc logs -f deployment/qwen38-flash -n ai`.
@@ -571,6 +597,35 @@ Verify the endpoint:
 oc port-forward svc/qwen38-flash 8000:8000 -n ai &
 curl -s localhost:8000/v1/models | jq '.data[].id'     # expect "qwen38_flash"
 ```
+
+Then check tool calling, which is what OpenCode actually depends on and the most likely thing to
+be silently wrong. A mismatched `--tool-call-parser` still answers `/v1/models` happily but returns
+the call as raw text in `content` instead of a structured `tool_calls` entry, and the agent then
+loops without ever running a tool:
+
+```bash
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+ "model":"qwen38_flash",
+ "messages":[{"role":"user","content":"What files are in the current directory? Use the tool."}],
+ "tools":[{"type":"function","function":{"name":"run_bash","description":"Run a bash command",
+   "parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}],
+ "tool_choice":"auto","max_tokens":256,"temperature":0}' | jq '.choices[0] | {finish_reason, tool_calls: .message.tool_calls}'
+```
+
+Expect `finish_reason: "tool_calls"` and a `tool_calls` array with valid JSON in `arguments`.
+
+On startup vLLM reports how much room is left for the KV cache once the weights are loaded. On a
+23 GB L4 with the settings above that is:
+
+```
+Available KV cache memory: 4.97 GiB
+GPU KV cache size: 108,464 tokens
+Maximum concurrency for 32,768 tokens per request: 3.31x
+```
+
+Those three lines are the ones to read when tuning. If the pod dies allocating the KV cache, lower
+`--max-model-len` to 24576 and then 16384; if it survives but preempts constantly under load,
+lower `--max-num-seqs` or the agent pod quota in `tekton/resourcequota-agents.yaml`.
 
 ![vLLM model pod running in the ai namespace](docs/images/vllm-pods-running.png)
 *The `qwen38-flash` pod is `Running` and `/v1/models` lists `qwen38_flash`.*
@@ -640,7 +695,7 @@ data:
             "qwen38_flash": {
               "name": "Qwen3.8 Flash",
               "limit": {
-                "context": 131072,
+                "context": 32768,
                 "output": 8192
               }
             }
@@ -1376,9 +1431,12 @@ usually means a wrong secret.
 - The agent step has a 3 hour limit, but the 3 hours of the whole run are shared with the clone,
   planning, `verify` and `publish`. A run that uses them up is cut off by Tekton before `publish`,
   and then no pull request is created. The `report-failure` comment tells you about it.
-- The model context is 128k tokens (`--max-model-len=131072`). It needs enough GPU memory for the KV cache: if
-  the pod fails to start or runs out of memory, lower the value in `ai/deployment-qwen38-flash.yaml` and the
-  `context` limit in the agent ConfigMap. Long issue threads or large repositories still reduce quality.
+- The model context is 32k tokens (`--max-model-len=32768`), down from the original 128k because a
+  single 24 GB card has to hold the weights and the KV cache. It needs enough GPU memory for that
+  cache: if the pod fails to start or runs out of memory, lower the value in
+  `ai/deployment-qwen38-flash.yaml` and the `context` limit in the agent ConfigMap (both must
+  match, in all three embedded OpenCode configs). 32k is the real ceiling on this setup: long issue
+  threads or large repositories reduce quality sooner than they would on the original hardware.
 - Comments on pull requests that start with `@ai` are not handled by `issue-comment-agent`
   (the trigger skips pull requests). Pull requests are handled by the review triggers.
 
@@ -1413,3 +1471,90 @@ Ideas for features and architecture changes, none of them implemented yet.
 - **Hardening.** `NetworkPolicy` limiting egress to the model, GitHub and the Maven repositories,
   `automountServiceAccountToken: false` for the agent pods, image digests instead of `:latest`,
   a signed skills artifact, and secrets from External Secrets or Vault instead of `oc apply`.
+
+## 12. Deployment log: single-GPU adaptation
+
+What this copy changes relative to [piomin/ai-software-factory](https://github.com/piomin/ai-software-factory),
+and why. Deployed and verified end to end on 2026-11-28.
+
+### The cluster
+
+OpenShift 4.20.46 on AWS, a single `g6.16xlarge` node: **one NVIDIA L4, 23 GB VRAM**, Ada
+generation (sm_89), 63.5 CPU and 253 GiB allocatable. Red Hat OpenShift AI 3.5.4, OpenShift
+Pipelines 1.24.3, NVIDIA GPU Operator 25.3.4, NFD, `gp3-csi` as the default `ReadWriteOnce`
+storage class.
+
+The original was built for a `g7e.12xlarge`: **two RTX PRO 6000 Blackwell, 96 GB each**, 512 GiB
+RAM. That is roughly 192 GB of VRAM against 23 GB here, so the model layer is the only part that
+could not be used as-is. Everything else transferred without modification.
+
+### Changes
+
+| File | Change | Why |
+|---|---|---|
+| `ai/deployment-qwen38-flash.yaml` | `RedHatAI/Qwen3.8-Flash-Next-NVFP4` → `nm-testing/Qwen3-Coder-30B-A3B-Instruct-W4A16-awq` | NVFP4 kernels require Blackwell (sm_100). W4A16 runs on Ada and the weights are 16.7 GB, so they fit on one card. |
+| | `--tensor-parallel-size` 2 → 1 | One GPU. |
+| | `--max-model-len` 131072 → 32768 | What is left for the KV cache after the weights. |
+| | `--gpu-memory-utilization` 0.90 → 0.95, added `--kv-cache-dtype=fp8` and `--max-num-seqs=4` | Buys back context: fp8 roughly doubles the usable cache, and capping concurrent sequences bounds its allocation. |
+| | dropped `--reasoning-parser=qwen3` | Qwen3-Coder is not a reasoning model; the parser would strip its output. |
+| | dropped `--no-enable-flashinfer-autotune` | Only relevant to the FlashInfer path on the original hardware. |
+| | image → `registry.redhat.io/rhaii/vllm-cuda-rhel9:3.5.4` | `rhaii-preview/…:v0.31.0` is a one-off preview tag. `3.5.4` is GA and matches the RHOAI version on this cluster. |
+| | 2 GPUs / 180–200 GiB → 1 GPU / 32–64 GiB, `shm` 32 Gi → 8 Gi | Sized for the node and the smaller model. |
+| `ai/pvc-qwen38-flash-cache.yaml` | 300 Gi → 100 Gi | 16.7 GB of weights rather than ~178 GB. |
+| `agents/configmap-agent-config.yaml` | `context` 131072 → 32768 in all three OpenCode configs; `output` 16384 → 8192 in the requirements config | Must not exceed `--max-model-len`, or requests fail. |
+| `tekton/pipeline-*.yaml` | bot identity → `amiralle-ai-software-factory-agent[bot]` / id `362412248` | Each deployment has its own GitHub App. |
+| `tekton/eventlistener-new-issue.yaml` | same bot login in the `new-issue` CEL filter | Otherwise the requirements agent's task issues are ignored. |
+| `tekton/resourcequota-agents.yaml` | `pods` 4 → 3 | 3.3× concurrency on one GPU: the listener plus 2 parallel runs. Three would thrash the KV cache. |
+
+`ai/deployment-qwen3-coder.yaml`, `ai/service-qwen3-coder.yaml` and everything under `secrets/`
+are untouched, as are all pipeline logic, tasks, trigger bindings and templates.
+
+### Keeping the names
+
+The deployment, the service and `--served-model-name` all keep their original values
+(`qwen38-flash`, `qwen38_flash`) even though the checkpoint behind them is different. The provider
+block in the agent ConfigMap and every reference in the four pipelines therefore needed no edit
+beyond the context limit. The display name "Qwen3.8 Flash" in the ConfigMap is now cosmetic.
+
+### Measured results
+
+vLLM startup on the L4:
+
+```
+Available KV cache memory: 4.97 GiB
+GPU KV cache size: 108,464 tokens
+Maximum concurrency for 32,768 tokens per request: 3.31x
+```
+
+First end-to-end run — an issue asking for a `@Size` constraint and two negative tests on one
+module of the showcase repository — completed in 13 minutes:
+
+| Task | Duration |
+|---|---|
+| print-event | 6 s |
+| fetch-skills | 13 s |
+| implement-and-create-pr | 11 min |
+| verify (`mvn -B -ntp verify`, 5 modules, BUILD SUCCESS) | 1 min 11 s |
+| publish | 15 s |
+
+The agent made exactly the requested change, added both tests, the build was green on the first
+attempt (0 of 3 fix attempts used), and the pull request was opened and auto-merged.
+
+### Things worth knowing, found while deploying
+
+- **The EventListener needs the ClusterRoleBinding.** Without
+  `tekton/clusterrolebinding-issue-agent-listener.yaml` it crash-loops on "cannot list
+  ClusterInterceptor". It is in the install list but easy to skip.
+- **`coschedule` must be `disabled`.** The operator default is `workspaces`, and each task here
+  mounts two PVC workspaces.
+- **A bad webhook secret fails completely silently.** The `github` ClusterInterceptor drops the
+  payload with no error in the EventListener log and no PipelineRun, while GitHub still records a
+  `202` delivery — so both sides look healthy. To tell a secret mismatch from a CEL rejection,
+  re-sign the same payload with the value actually in the cluster secret and POST it by hand; if a
+  PipelineRun appears, the two sides disagree.
+- **The `verify` task log is only the tail of the Maven output.** A green reactor summary does not
+  show per-module test counts, and a `No tests to run.` line near the end may come from a module
+  that has no Java tests at all (the `frontend` module, here) rather than from the one that
+  changed.
+- **Check tool calling, not just `/v1/models`.** The wrong `--tool-call-parser` leaves the endpoint
+  looking healthy while the agent silently never runs a tool. The probe is in section 5.

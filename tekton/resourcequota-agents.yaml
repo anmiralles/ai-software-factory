@@ -8,4 +8,4 @@ metadata:
   namespace: agents
 spec:
   hard:
-    pods: "4"
+    pods: "3"
