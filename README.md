@@ -66,7 +66,7 @@ stranger on a public repository does nothing.
 ## Showcase
 
 The approach described here is in use in a sample application repository:
-[piomin/ai-software-factory-showcase](https://github.com/piomin/ai-software-factory-showcase).
+[anmiralles/ai-software-factory-showcase](https://github.com/anmiralles/ai-software-factory-showcase).
 The GitHub App from this guide is installed there, and the repository has an `AGENTS.md` with the
 rules the agent follows. Browse its closed issues and merged pull requests to see the factory at
 work: the plan comment on a new issue, the pull request opened by the bot, the human approval and
